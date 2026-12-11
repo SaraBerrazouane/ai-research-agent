@@ -2,11 +2,13 @@
 Backend for the AI Research Agent.
 
 A ReAct agent that can search the web (Tavily) and fetch live weather
-(Open-Meteo), powered by a free model through OpenRouter.
+(Open-Meteo, with MET Norway as a fallback), powered by a free model
+through OpenRouter.
 """
 
 import os
 import re
+import time
 
 import certifi
 import requests
@@ -22,6 +24,8 @@ load_dotenv()
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_MODEL = "openrouter/free"
+
+HTTP_HEADERS = {"User-Agent": "ai-research-agent/1.0 (student project)"}
 
 WEATHER_KEYWORDS = (
     "weather", "temperature", "forecast", "rain", "snow", "sunny",
@@ -47,6 +51,86 @@ WEATHER_CODES = {
 
 
 # ------------------------------------------------------------------
+# Weather providers
+# ------------------------------------------------------------------
+def _open_meteo_current(lat: float, lon: float) -> dict:
+    """Current weather from Open-Meteo. Raises on any failure."""
+    last_problem = "unknown error"
+    for attempt in range(3):
+        try:
+            resp = requests.get(
+                "https://api.open-meteo.com/v1/forecast",
+                params={
+                    "latitude": lat,
+                    "longitude": lon,
+                    "current": "temperature_2m,relative_humidity_2m,weather_code",
+                },
+                headers=HTTP_HEADERS,
+                timeout=10,
+            )
+            data = resp.json()
+            current = data.get("current")
+            if resp.status_code == 200 and current:
+                return {
+                    "temp": current["temperature_2m"],
+                    "humidity": current["relative_humidity_2m"],
+                    "condition": WEATHER_CODES.get(current["weather_code"], "Unknown"),
+                }
+            last_problem = f"HTTP {resp.status_code}: {data.get('reason', str(data)[:150])}"
+        except Exception as e:
+            last_problem = str(e)
+        time.sleep(1 + attempt)
+    raise RuntimeError(f"Open-Meteo failed ({last_problem})")
+
+
+def _symbol_to_condition(symbol: str) -> str:
+    """Convert a MET Norway symbol code to a label the app can classify."""
+    s = symbol.lower()
+    if "thunder" in s:
+        return "Thunderstorm"
+    if "snow" in s or "sleet" in s:
+        return "Snow"
+    if "rain" in s or "drizzle" in s:
+        return "Rain"
+    if "fog" in s:
+        return "Fog"
+    if "partlycloudy" in s:
+        return "Partly cloudy"
+    if "cloudy" in s:
+        return "Overcast"
+    if "fair" in s:
+        return "Mainly clear"
+    if "clearsky" in s:
+        return "Clear sky"
+    return "Overcast"
+
+
+def _met_no_current(lat: float, lon: float) -> dict:
+    """Current weather from MET Norway. Raises on any failure."""
+    resp = requests.get(
+        "https://api.met.no/weatherapi/locationforecast/2.0/compact",
+        params={"lat": round(lat, 4), "lon": round(lon, 4)},
+        headers=HTTP_HEADERS,
+        timeout=15,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"MET Norway failed (HTTP {resp.status_code})")
+
+    first = resp.json()["properties"]["timeseries"][0]["data"]
+    details = first["instant"]["details"]
+    symbol = (
+        first.get("next_1_hours", {}).get("summary", {}).get("symbol_code")
+        or first.get("next_6_hours", {}).get("summary", {}).get("symbol_code")
+        or "cloudy"
+    )
+    return {
+        "temp": details["air_temperature"],
+        "humidity": round(details.get("relative_humidity", 0)),
+        "condition": _symbol_to_condition(symbol),
+    }
+
+
+# ------------------------------------------------------------------
 # Tools
 # ------------------------------------------------------------------
 @tool
@@ -57,41 +141,46 @@ def get_weather_data(city: str) -> str:
     """
     city = city.strip().strip("'\"")
 
+    # Step 1: turn the city name into coordinates
     try:
-        # Step 1: turn the city name into coordinates
         geo = requests.get(
             "https://geocoding-api.open-meteo.com/v1/search",
             params={"name": city, "count": 1},
+            headers=HTTP_HEADERS,
             timeout=10,
         ).json()
-
-        if not geo.get("results"):
-            return f"Could not find the city: {city}"
-
-        place = geo["results"][0]
-
-        # Step 2: get the current weather for those coordinates
-        weather = requests.get(
-            "https://api.open-meteo.com/v1/forecast",
-            params={
-                "latitude": place["latitude"],
-                "longitude": place["longitude"],
-                "current": "temperature_2m,relative_humidity_2m,weather_code",
-            },
-            timeout=10,
-        ).json()
-
-        current = weather["current"]
-
-        return (
-            f"City: {place['name']}, {place.get('country', '')}\n"
-            f"Temperature: {current['temperature_2m']}°C\n"
-            f"Weather: {WEATHER_CODES.get(current['weather_code'], 'Unknown')}\n"
-            f"Humidity: {current['relative_humidity_2m']}%"
-        )
-
     except Exception as e:
-        return f"Could not fetch weather data for {city}. Error: {e}"
+        return f"Could not fetch weather data for {city}. Geocoding error: {e}"
+
+    if not geo.get("results"):
+        reason = geo.get("reason")
+        if reason:
+            return f"Could not fetch weather data for {city}. Geocoding error: {reason}"
+        return f"Could not find the city: {city}"
+
+    place = geo["results"][0]
+    lat, lon = place["latitude"], place["longitude"]
+
+    # Step 2: get the current weather, with a fallback provider
+    problems = []
+    data = None
+    for provider in (_open_meteo_current, _met_no_current):
+        try:
+            data = provider(lat, lon)
+            break
+        except Exception as e:
+            problems.append(str(e))
+            print(f"[weather] {e}", flush=True)
+
+    if data is None:
+        return f"Could not fetch weather data for {city}. " + " | ".join(problems)
+
+    return (
+        f"City: {place['name']}, {place.get('country', '')}\n"
+        f"Temperature: {data['temp']}°C\n"
+        f"Weather: {data['condition']}\n"
+        f"Humidity: {data['humidity']}%"
+    )
 
 
 # ------------------------------------------------------------------
