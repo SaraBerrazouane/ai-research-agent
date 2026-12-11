@@ -6,6 +6,7 @@ A ReAct agent that can search the web (Tavily) and fetch live weather
 """
 
 import os
+import re
 
 import certifi
 import requests
@@ -14,7 +15,6 @@ from langchain import hub
 from langchain.agents import AgentExecutor, create_react_agent
 from langchain.tools import tool
 from langchain_community.tools.tavily_search import TavilySearchResults
-from langchain_core.prompts import PromptTemplate
 from langchain_openai import ChatOpenAI
 
 os.environ["SSL_CERT_FILE"] = certifi.where()
@@ -22,6 +22,16 @@ load_dotenv()
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_MODEL = "openrouter/free"
+
+WEATHER_KEYWORDS = (
+    "weather", "temperature", "forecast", "rain", "snow", "sunny",
+    "cloud", "storm", "degrees", "hot", "cold", "humid", "fog",
+)
+
+WEATHER_HINT = (
+    "\n\n(Important: for any weather or temperature information you MUST use the "
+    "get_weather_data tool with the city name. Do not use web search for weather.)"
+)
 
 WEATHER_CODES = {
     0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
@@ -42,23 +52,18 @@ WEATHER_CODES = {
 @tool
 def get_weather_data(city: str) -> str:
     """
-    ALWAYS use this tool for current weather, temperature or conditions in a city.
+    Fetch current weather information (temperature, conditions, humidity) for a city.
     Input should be just the city name, for example: Paris
     """
-    # Keep only the city name: "Ottawa, Canada" -> "Ottawa"
-    city = city.split(",")[0].strip().strip("'\"")
-    headers = {"User-Agent": "ai-research-agent/1.0"}
+    city = city.strip().strip("'\"")
 
     try:
         # Step 1: turn the city name into coordinates
-        geo_response = requests.get(
+        geo = requests.get(
             "https://geocoding-api.open-meteo.com/v1/search",
-            params={"name": city, "count": 1, "language": "en", "format": "json"},
-            headers=headers,
-            timeout=15,
-        )
-        geo_response.raise_for_status()
-        geo = geo_response.json()
+            params={"name": city, "count": 1},
+            timeout=10,
+        ).json()
 
         if not geo.get("results"):
             return f"Could not find the city: {city}"
@@ -66,18 +71,17 @@ def get_weather_data(city: str) -> str:
         place = geo["results"][0]
 
         # Step 2: get the current weather for those coordinates
-        weather_response = requests.get(
+        weather = requests.get(
             "https://api.open-meteo.com/v1/forecast",
             params={
                 "latitude": place["latitude"],
                 "longitude": place["longitude"],
                 "current": "temperature_2m,relative_humidity_2m,weather_code",
             },
-            headers=headers,
-            timeout=15,
-        )
-        weather_response.raise_for_status()
-        current = weather_response.json()["current"]
+            timeout=10,
+        ).json()
+
+        current = weather["current"]
 
         return (
             f"City: {place['name']}, {place.get('country', '')}\n"
@@ -89,38 +93,41 @@ def get_weather_data(city: str) -> str:
     except Exception as e:
         return f"Could not fetch weather data for {city}. Error: {e}"
 
+
 # ------------------------------------------------------------------
 # Agent
 # ------------------------------------------------------------------
-EXTRA_RULES = """IMPORTANT RULES:
-- For ANY question about the current weather, temperature or conditions in a city, you MUST use the get_weather_data tool with just the city name. Never use web search for weather.
-- Use web search only for news and facts you do not already know.
-
-Begin!"""
-
-
-def build_agent_executor() -> AgentExecutor:
-    """Create the LLM, tools and ReAct agent."""
+def _build_llm() -> ChatOpenAI:
     api_key = os.getenv("OPENAI_API_KEY")  # holds the OpenRouter key
     if not api_key:
         raise RuntimeError("OPENAI_API_KEY (your OpenRouter key) is missing in .env")
-    if not os.getenv("TAVILY_API_KEY"):
-        raise RuntimeError("TAVILY_API_KEY is missing in .env")
-
-    llm = ChatOpenAI(
+    return ChatOpenAI(
         model=os.getenv("OPENROUTER_MODEL", DEFAULT_MODEL),
         openai_api_key=api_key,
         openai_api_base=OPENROUTER_BASE_URL,
         temperature=0,
     )
 
+
+_helper_llm = None
+
+
+def _get_helper_llm() -> ChatOpenAI:
+    global _helper_llm
+    if _helper_llm is None:
+        _helper_llm = _build_llm()
+    return _helper_llm
+
+
+def build_agent_executor() -> AgentExecutor:
+    """Create the LLM, tools and ReAct agent."""
+    if not os.getenv("TAVILY_API_KEY"):
+        raise RuntimeError("TAVILY_API_KEY is missing in .env")
+
+    llm = _build_llm()
+
     tools = [TavilySearchResults(max_results=2), get_weather_data]
-
-    base_prompt = hub.pull("hwchase17/react")
-    prompt = PromptTemplate.from_template(
-        base_prompt.template.replace("Begin!", EXTRA_RULES)
-    )
-
+    prompt = hub.pull("hwchase17/react")
     agent = create_react_agent(llm=llm, tools=tools, prompt=prompt)
 
     return AgentExecutor(
@@ -133,6 +140,60 @@ def build_agent_executor() -> AgentExecutor:
     )
 
 
+# ------------------------------------------------------------------
+# Weather fallback
+# ------------------------------------------------------------------
+def _has_weather_step(steps) -> bool:
+    for step in steps:
+        if step["tool"] == "get_weather_data" and "Temperature:" in step["result"]:
+            return True
+    return False
+
+
+def _mentions_weather(text: str) -> bool:
+    t = text.lower()
+    return any(k in t for k in WEATHER_KEYWORDS)
+
+
+def _find_city(question: str, answer: str) -> str | None:
+    """Ask the model which city the weather part of the question is about."""
+    prompt = (
+        "A user asked a question and received an answer. "
+        "If the user wants the current weather of one specific city, "
+        "reply with ONLY that city name (English spelling, no country, no punctuation). "
+        "If no single city is involved, reply with ONLY the word NONE.\n\n"
+        f"Question: {question}\n\nAnswer: {answer}\n\nCity:"
+    )
+    try:
+        reply = _get_helper_llm().invoke(prompt).content.strip()
+    except Exception:
+        return None
+
+    first_line = reply.splitlines()[0].strip().strip("'\".,*") if reply else ""
+    if not first_line or first_line.upper() == "NONE" or len(first_line) > 60:
+        return None
+    if not re.fullmatch(r"[\w\s'\-\.]+", first_line, flags=re.UNICODE):
+        return None
+    return first_line
+
+
+def _ensure_weather_step(question: str, output: str, steps: list) -> list:
+    """If the agent skipped the weather tool, call it ourselves so the page animates."""
+    if _has_weather_step(steps) or not _mentions_weather(question):
+        return steps
+
+    city = _find_city(question, output)
+    if not city:
+        return steps
+
+    result = get_weather_data.invoke({"city": city})
+    if "Temperature:" in result:
+        steps = steps + [
+            {"tool": "get_weather_data", "input": city, "result": result}
+        ]
+    return steps
+
+
 def run_agent(executor: AgentExecutor, question: str, retries: int = 2) -> dict:
     """
     Ask the agent a question.
@@ -142,7 +203,11 @@ def run_agent(executor: AgentExecutor, question: str, retries: int = 2) -> dict:
     last_error = None
     for _ in range(retries + 1):
         try:
-            response = executor.invoke({"input": question})
+            agent_input = question
+            if _mentions_weather(question):
+                agent_input = question + WEATHER_HINT
+
+            response = executor.invoke({"input": agent_input})
             steps = [
                 {
                     "tool": action.tool,
@@ -151,6 +216,7 @@ def run_agent(executor: AgentExecutor, question: str, retries: int = 2) -> dict:
                 }
                 for action, observation in response.get("intermediate_steps", [])
             ]
+            steps = _ensure_weather_step(question, response["output"], steps)
             return {"output": response["output"], "steps": steps}
         except Exception as e:
             last_error = e
