@@ -1,43 +1,37 @@
 """
 Backend for the AI Research Agent.
-
-A ReAct agent that can search the web (Tavily) and fetch live weather
-(Open-Meteo, with MET Norway as a fallback), powered by a free model
-through OpenRouter.
+Same steps as nnl.py: tools, llm, prompt, agent, executor.
 """
 
+# %%
 import os
 import re
 import time
-
 import certifi
 import requests
 from dotenv import load_dotenv
-from langchain import hub
-from langchain.agents import AgentExecutor, create_react_agent
-from langchain.tools import tool
-from langchain_community.tools.tavily_search import TavilySearchResults
-from langchain_openai import ChatOpenAI
 
+from langchain_openai import ChatOpenAI
+from langchain_community.tools.tavily_search import TavilySearchResults
+from langchain import hub
+from langchain.tools import tool
+from langchain.agents import create_react_agent, AgentExecutor
+
+# %%
+# Load environment variables from .env file (or from Render)
 os.environ["SSL_CERT_FILE"] = certifi.where()
 load_dotenv()
 
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_MODEL = "openrouter/free"
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
 
-HTTP_HEADERS = {"User-Agent": "ai-research-agent/1.0 (student project)"}
+# %%
+# Tools
+search_tool = TavilySearchResults(max_results=2)
 
-WEATHER_KEYWORDS = (
-    "weather", "temperature", "forecast", "rain", "snow", "sunny",
-    "cloud", "storm", "degrees", "hot", "cold", "humid", "fog",
-)
-
-WEATHER_HINT = (
-    "\n\n(Important: for any weather or temperature information you MUST use the "
-    "get_weather_data tool with the city name. Do not use web search for weather.)"
-)
-
-WEATHER_CODES = {
+# %%
+# Weather codes used by Open-Meteo
+codes = {
     0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
     45: "Fog", 48: "Fog", 51: "Light drizzle", 53: "Drizzle", 55: "Heavy drizzle",
     56: "Freezing drizzle", 57: "Freezing drizzle",
@@ -49,90 +43,11 @@ WEATHER_CODES = {
     95: "Thunderstorm", 96: "Thunderstorm with hail", 99: "Thunderstorm with hail",
 }
 
-
-# ------------------------------------------------------------------
-# Weather providers
-# ------------------------------------------------------------------
-def _open_meteo_current(lat: float, lon: float) -> dict:
-    """Current weather from Open-Meteo. Raises on any failure."""
-    last_problem = "unknown error"
-    for attempt in range(3):
-        try:
-            resp = requests.get(
-                "https://api.open-meteo.com/v1/forecast",
-                params={
-                    "latitude": lat,
-                    "longitude": lon,
-                    "current": "temperature_2m,relative_humidity_2m,weather_code",
-                },
-                headers=HTTP_HEADERS,
-                timeout=10,
-            )
-            data = resp.json()
-            current = data.get("current")
-            if resp.status_code == 200 and current:
-                return {
-                    "temp": current["temperature_2m"],
-                    "humidity": current["relative_humidity_2m"],
-                    "condition": WEATHER_CODES.get(current["weather_code"], "Unknown"),
-                }
-            last_problem = f"HTTP {resp.status_code}: {data.get('reason', str(data)[:150])}"
-        except Exception as e:
-            last_problem = str(e)
-        time.sleep(1 + attempt)
-    raise RuntimeError(f"Open-Meteo failed ({last_problem})")
+headers = {"User-Agent": "ai-research-agent/1.0 (student project)"}
 
 
-def _symbol_to_condition(symbol: str) -> str:
-    """Convert a MET Norway symbol code to a label the app can classify."""
-    s = symbol.lower()
-    if "thunder" in s:
-        return "Thunderstorm"
-    if "snow" in s or "sleet" in s:
-        return "Snow"
-    if "rain" in s or "drizzle" in s:
-        return "Rain"
-    if "fog" in s:
-        return "Fog"
-    if "partlycloudy" in s:
-        return "Partly cloudy"
-    if "cloudy" in s:
-        return "Overcast"
-    if "fair" in s:
-        return "Mainly clear"
-    if "clearsky" in s:
-        return "Clear sky"
-    return "Overcast"
-
-
-def _met_no_current(lat: float, lon: float) -> dict:
-    """Current weather from MET Norway. Raises on any failure."""
-    resp = requests.get(
-        "https://api.met.no/weatherapi/locationforecast/2.0/compact",
-        params={"lat": round(lat, 4), "lon": round(lon, 4)},
-        headers=HTTP_HEADERS,
-        timeout=15,
-    )
-    if resp.status_code != 200:
-        raise RuntimeError(f"MET Norway failed (HTTP {resp.status_code})")
-
-    first = resp.json()["properties"]["timeseries"][0]["data"]
-    details = first["instant"]["details"]
-    symbol = (
-        first.get("next_1_hours", {}).get("summary", {}).get("symbol_code")
-        or first.get("next_6_hours", {}).get("summary", {}).get("symbol_code")
-        or "cloudy"
-    )
-    return {
-        "temp": details["air_temperature"],
-        "humidity": round(details.get("relative_humidity", 0)),
-        "condition": _symbol_to_condition(symbol),
-    }
-
-
-# ------------------------------------------------------------------
-# Tools
-# ------------------------------------------------------------------
+# %%
+# Custom tool to fetch weather data (Open-Meteo, with MET Norway as a backup)
 @tool
 def get_weather_data(city: str) -> str:
     """
@@ -141,180 +56,194 @@ def get_weather_data(city: str) -> str:
     """
     city = city.strip().strip("'\"")
 
-    # Step 1: turn the city name into coordinates
     try:
+        # Step 1: turn the city name into coordinates
         geo = requests.get(
             "https://geocoding-api.open-meteo.com/v1/search",
             params={"name": city, "count": 1},
-            headers=HTTP_HEADERS,
+            headers=headers,
             timeout=10,
         ).json()
+
+        if not geo.get("results"):
+            return f"Could not find the city: {city}"
+
+        place = geo["results"][0]
+
+        temp = None
+        humidity = None
+        condition = None
+
+        # Step 2: get the current weather from Open-Meteo (3 attempts)
+        for attempt in range(3):
+            try:
+                weather = requests.get(
+                    "https://api.open-meteo.com/v1/forecast",
+                    params={
+                        "latitude": place["latitude"],
+                        "longitude": place["longitude"],
+                        "current": "temperature_2m,relative_humidity_2m,weather_code",
+                    },
+                    headers=headers,
+                    timeout=10,
+                ).json()
+
+                if "current" in weather:
+                    current = weather["current"]
+                    temp = current["temperature_2m"]
+                    humidity = current["relative_humidity_2m"]
+                    condition = codes.get(current["weather_code"], "Unknown")
+                    break
+            except Exception:
+                pass
+            time.sleep(1)
+
+        # Step 3: if Open-Meteo refused, use MET Norway instead
+        if temp is None:
+            met = requests.get(
+                "https://api.met.no/weatherapi/locationforecast/2.0/compact",
+                params={
+                    "lat": round(place["latitude"], 4),
+                    "lon": round(place["longitude"], 4),
+                },
+                headers=headers,
+                timeout=15,
+            ).json()
+
+            first = met["properties"]["timeseries"][0]["data"]
+            temp = first["instant"]["details"]["air_temperature"]
+            humidity = round(first["instant"]["details"].get("relative_humidity", 0))
+
+            symbol = first["next_1_hours"]["summary"]["symbol_code"].lower()
+            if "thunder" in symbol:
+                condition = "Thunderstorm"
+            elif "snow" in symbol or "sleet" in symbol:
+                condition = "Snow"
+            elif "rain" in symbol or "drizzle" in symbol:
+                condition = "Rain"
+            elif "fog" in symbol:
+                condition = "Fog"
+            elif "partlycloudy" in symbol:
+                condition = "Partly cloudy"
+            elif "cloudy" in symbol:
+                condition = "Overcast"
+            elif "clearsky" in symbol or "fair" in symbol:
+                condition = "Clear sky"
+            else:
+                condition = "Overcast"
+
+        return (
+            f"City: {place['name']}, {place.get('country', '')}\n"
+            f"Temperature: {temp}°C\n"
+            f"Weather: {condition}\n"
+            f"Humidity: {humidity}%"
+        )
+
     except Exception as e:
-        return f"Could not fetch weather data for {city}. Geocoding error: {e}"
+        return f"Could not fetch weather data for {city}. Error: {e}"
 
-    if not geo.get("results"):
-        reason = geo.get("reason")
-        if reason:
-            return f"Could not fetch weather data for {city}. Geocoding error: {reason}"
-        return f"Could not find the city: {city}"
 
-    place = geo["results"][0]
-    lat, lon = place["latitude"], place["longitude"]
+# %%
+# Initialize the llm
+llm = ChatOpenAI(
+    model="openrouter/free",
+    openai_api_key=OPENAI_API_KEY,
+    openai_api_base="https://openrouter.ai/api/v1",
+    temperature=0,
+)
 
-    # Step 2: get the current weather, with a fallback provider
-    problems = []
-    data = None
-    for provider in (_open_meteo_current, _met_no_current):
-        try:
-            data = provider(lat, lon)
-            break
-        except Exception as e:
-            problems.append(str(e))
-            print(f"[weather] {e}", flush=True)
+# %%
+# Prompt
+prompt = hub.pull("hwchase17/react")
 
-    if data is None:
-        return f"Could not fetch weather data for {city}. " + " | ".join(problems)
+# %%
+# The tools
+tools = [search_tool, get_weather_data]
 
-    return (
-        f"City: {place['name']}, {place.get('country', '')}\n"
-        f"Temperature: {data['temp']}°C\n"
-        f"Weather: {data['condition']}\n"
-        f"Humidity: {data['humidity']}%"
+# %%
+# Creating the agent
+agent = create_react_agent(
+    llm=llm,
+    tools=tools,
+    prompt=prompt,
+)
+
+# %%
+# Executor (return_intermediate_steps lets app.py see the weather tool result)
+agent_executor = AgentExecutor(
+    agent=agent,
+    tools=tools,
+    verbose=True,
+    handle_parsing_errors=True,
+    max_iterations=6,
+    return_intermediate_steps=True,
+)
+
+# %%
+# Words that tell us the question is about weather
+weather_words = [
+    "weather", "temperature", "forecast", "rain", "snow", "sunny",
+    "cloud", "storm", "degrees", "hot", "cold", "humid", "fog",
+]
+
+
+def is_weather_question(text):
+    text = text.lower()
+    return any(word in text for word in weather_words)
+
+
+# %%
+# Functions used by app.py
+def build_agent_executor():
+    return agent_executor
+
+
+def run_agent(executor, question):
+    # Tell the agent to use the weather tool, not web search
+    agent_input = question
+    if is_weather_question(question):
+        agent_input = (
+            question
+            + "\n\n(Important: for weather or temperature you MUST use the "
+            "get_weather_data tool with the city name. Do not use web search for weather.)"
+        )
+
+    response = executor.invoke({"input": agent_input})
+
+    # Keep the tool calls so app.py can find the weather result
+    steps = []
+    for action, observation in response["intermediate_steps"]:
+        steps.append({
+            "tool": action.tool,
+            "input": str(action.tool_input),
+            "result": str(observation),
+        })
+
+    # If the agent skipped the weather tool, call it ourselves
+    used_weather_tool = any(
+        s["tool"] == "get_weather_data" and "Temperature:" in s["result"]
+        for s in steps
     )
 
+    if is_weather_question(question) and not used_weather_tool:
+        city_prompt = (
+            "Which one city does this question want the weather for? "
+            "Reply with ONLY the city name in English, or the word NONE.\n\n"
+            f"Question: {question}\n\nAnswer: {response['output']}\n\nCity:"
+        )
+        city = llm.invoke(city_prompt).content.strip().splitlines()[0].strip("'\".,* ")
 
-# ------------------------------------------------------------------
-# Agent
-# ------------------------------------------------------------------
-def _build_llm() -> ChatOpenAI:
-    api_key = os.getenv("OPENAI_API_KEY")  # holds the OpenRouter key
-    if not api_key:
-        raise RuntimeError("OPENAI_API_KEY (your OpenRouter key) is missing in .env")
-    return ChatOpenAI(
-        model=os.getenv("OPENROUTER_MODEL", DEFAULT_MODEL),
-        openai_api_key=api_key,
-        openai_api_base=OPENROUTER_BASE_URL,
-        temperature=0,
-    )
+        if city and city.upper() != "NONE" and re.fullmatch(r"[\w\s'\-\.]+", city):
+            result = get_weather_data.invoke({"city": city})
+            if "Temperature:" in result:
+                steps.append({"tool": "get_weather_data", "input": city, "result": result})
 
-
-_helper_llm = None
+    return {"output": response["output"], "steps": steps}
 
 
-def _get_helper_llm() -> ChatOpenAI:
-    global _helper_llm
-    if _helper_llm is None:
-        _helper_llm = _build_llm()
-    return _helper_llm
-
-
-def build_agent_executor() -> AgentExecutor:
-    """Create the LLM, tools and ReAct agent."""
-    if not os.getenv("TAVILY_API_KEY"):
-        raise RuntimeError("TAVILY_API_KEY is missing in .env")
-
-    llm = _build_llm()
-
-    tools = [TavilySearchResults(max_results=2), get_weather_data]
-    prompt = hub.pull("hwchase17/react")
-    agent = create_react_agent(llm=llm, tools=tools, prompt=prompt)
-
-    return AgentExecutor(
-        agent=agent,
-        tools=tools,
-        verbose=True,
-        handle_parsing_errors=True,
-        max_iterations=6,
-        return_intermediate_steps=True,
-    )
-
-
-# ------------------------------------------------------------------
-# Weather fallback
-# ------------------------------------------------------------------
-def _has_weather_step(steps) -> bool:
-    for step in steps:
-        if step["tool"] == "get_weather_data" and "Temperature:" in step["result"]:
-            return True
-    return False
-
-
-def _mentions_weather(text: str) -> bool:
-    t = text.lower()
-    return any(k in t for k in WEATHER_KEYWORDS)
-
-
-def _find_city(question: str, answer: str) -> str | None:
-    """Ask the model which city the weather part of the question is about."""
-    prompt = (
-        "A user asked a question and received an answer. "
-        "If the user wants the current weather of one specific city, "
-        "reply with ONLY that city name (English spelling, no country, no punctuation). "
-        "If no single city is involved, reply with ONLY the word NONE.\n\n"
-        f"Question: {question}\n\nAnswer: {answer}\n\nCity:"
-    )
-    try:
-        reply = _get_helper_llm().invoke(prompt).content.strip()
-    except Exception:
-        return None
-
-    first_line = reply.splitlines()[0].strip().strip("'\".,*") if reply else ""
-    if not first_line or first_line.upper() == "NONE" or len(first_line) > 60:
-        return None
-    if not re.fullmatch(r"[\w\s'\-\.]+", first_line, flags=re.UNICODE):
-        return None
-    return first_line
-
-
-def _ensure_weather_step(question: str, output: str, steps: list) -> list:
-    """If the agent skipped the weather tool, call it ourselves so the page animates."""
-    if _has_weather_step(steps) or not _mentions_weather(question):
-        return steps
-
-    city = _find_city(question, output)
-    if not city:
-        return steps
-
-    result = get_weather_data.invoke({"city": city})
-    if "Temperature:" in result:
-        steps = steps + [
-            {"tool": "get_weather_data", "input": city, "result": result}
-        ]
-    return steps
-
-
-def run_agent(executor: AgentExecutor, question: str, retries: int = 2) -> dict:
-    """
-    Ask the agent a question.
-    Returns {"output": str, "steps": [{"tool", "input", "result"}, ...]}.
-    Retries on failure because free models are occasionally flaky.
-    """
-    last_error = None
-    for _ in range(retries + 1):
-        try:
-            agent_input = question
-            if _mentions_weather(question):
-                agent_input = question + WEATHER_HINT
-
-            response = executor.invoke({"input": agent_input})
-            steps = [
-                {
-                    "tool": action.tool,
-                    "input": str(action.tool_input),
-                    "result": str(observation),
-                }
-                for action, observation in response.get("intermediate_steps", [])
-            ]
-            steps = _ensure_weather_step(question, response["output"], steps)
-            return {"output": response["output"], "steps": steps}
-        except Exception as e:
-            last_error = e
-    raise last_error
-
-
+# %%
 if __name__ == "__main__":
-    executor = build_agent_executor()
     result = run_agent(
-        executor, "what is the capital of france ? and what is its temperature now"
+        agent_executor, "what is the capital of france ? and what is its temperature now"
     )
     print("\nFinal answer:", result["output"])
