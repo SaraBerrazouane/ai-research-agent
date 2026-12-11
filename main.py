@@ -14,6 +14,7 @@ from langchain import hub
 from langchain.agents import AgentExecutor, create_react_agent
 from langchain.tools import tool
 from langchain_community.tools.tavily_search import TavilySearchResults
+from langchain_core.prompts import PromptTemplate
 from langchain_openai import ChatOpenAI
 
 os.environ["SSL_CERT_FILE"] = certifi.where()
@@ -41,7 +42,7 @@ WEATHER_CODES = {
 @tool
 def get_weather_data(city: str) -> str:
     """
-    Fetch current weather information (temperature, conditions, humidity) for a city.
+    ALWAYS use this tool for current weather, temperature or conditions in a city.
     Input should be just the city name, for example: Paris
     """
     city = city.strip().strip("'\"")
@@ -86,6 +87,13 @@ def get_weather_data(city: str) -> str:
 # ------------------------------------------------------------------
 # Agent
 # ------------------------------------------------------------------
+EXTRA_RULES = """IMPORTANT RULES:
+- For ANY question about the current weather, temperature or conditions in a city, you MUST use the get_weather_data tool with just the city name. Never use web search for weather.
+- Use web search only for news and facts you do not already know.
+
+Begin!"""
+
+
 def build_agent_executor() -> AgentExecutor:
     """Create the LLM, tools and ReAct agent."""
     api_key = os.getenv("OPENAI_API_KEY")  # holds the OpenRouter key
@@ -102,7 +110,12 @@ def build_agent_executor() -> AgentExecutor:
     )
 
     tools = [TavilySearchResults(max_results=2), get_weather_data]
-    prompt = hub.pull("hwchase17/react")
+
+    base_prompt = hub.pull("hwchase17/react")
+    prompt = PromptTemplate.from_template(
+        base_prompt.template.replace("Begin!", EXTRA_RULES)
+    )
+
     agent = create_react_agent(llm=llm, tools=tools, prompt=prompt)
 
     return AgentExecutor(
