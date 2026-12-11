@@ -45,15 +45,20 @@ def get_weather_data(city: str) -> str:
     ALWAYS use this tool for current weather, temperature or conditions in a city.
     Input should be just the city name, for example: Paris
     """
-    city = city.strip().strip("'\"")
+    # Keep only the city name: "Ottawa, Canada" -> "Ottawa"
+    city = city.split(",")[0].strip().strip("'\"")
+    headers = {"User-Agent": "ai-research-agent/1.0"}
 
     try:
         # Step 1: turn the city name into coordinates
-        geo = requests.get(
+        geo_response = requests.get(
             "https://geocoding-api.open-meteo.com/v1/search",
-            params={"name": city, "count": 1},
-            timeout=10,
-        ).json()
+            params={"name": city, "count": 1, "language": "en", "format": "json"},
+            headers=headers,
+            timeout=15,
+        )
+        geo_response.raise_for_status()
+        geo = geo_response.json()
 
         if not geo.get("results"):
             return f"Could not find the city: {city}"
@@ -61,17 +66,18 @@ def get_weather_data(city: str) -> str:
         place = geo["results"][0]
 
         # Step 2: get the current weather for those coordinates
-        weather = requests.get(
+        weather_response = requests.get(
             "https://api.open-meteo.com/v1/forecast",
             params={
                 "latitude": place["latitude"],
                 "longitude": place["longitude"],
                 "current": "temperature_2m,relative_humidity_2m,weather_code",
             },
-            timeout=10,
-        ).json()
-
-        current = weather["current"]
+            headers=headers,
+            timeout=15,
+        )
+        weather_response.raise_for_status()
+        current = weather_response.json()["current"]
 
         return (
             f"City: {place['name']}, {place.get('country', '')}\n"
@@ -82,7 +88,6 @@ def get_weather_data(city: str) -> str:
 
     except Exception as e:
         return f"Could not fetch weather data for {city}. Error: {e}"
-
 
 # ------------------------------------------------------------------
 # Agent
